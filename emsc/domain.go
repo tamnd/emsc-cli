@@ -2,172 +2,158 @@ package emsc
 
 import (
 	"context"
-	"net/url"
+	"fmt"
 	"strings"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes emsc as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
-//
-//	import _ "github.com/tamnd/emsc-cli/emsc"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// emsc:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone emsc binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the emsc driver. It carries no state; the per-run client is
+// Domain is the EMSC driver. It carries no state; the per-run client is
 // built by the factory Register hands kit.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, the hostnames a pasted link is matched against,
+// and the identity reused for the binary's help and version.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "emsc",
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "emsc",
-			Short:  "A command line for emsc.",
-			Long: `A command line for emsc.
+			Short:  "Search 1.5M+ seismic events from the European Mediterranean Seismological Centre.",
+			Long: `Search 1.5M+ earthquake and seismic events from EMSC.
 
-emsc reads public emsc data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+emsc reads from the EMSC FDSN event web service over HTTPS. No API key required.`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/emsc-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `emsc page` and
-	// `ant get emsc://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{Name: "search", Group: "read", List: true,
+		Summary: "Search seismic events (--minmag, --maxmag, --start, --end, --limit)",
+		Args:    []kit.Arg{}}, searchEvents)
 
-	// List op: members of a page, the home of `emsc links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// emsc://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{Name: "recent", Group: "read", List: true,
+		Summary: "List recent seismic events (--minmag, --limit)"}, recentEvents)
+
+	kit.Handle(app, kit.OpMeta{Name: "count", Group: "read", Single: true,
+		Summary: "Count seismic events (--minmag)"}, countEvents)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
 	c := NewClient()
 	if cfg.UserAgent != "" {
-		c.UserAgent = cfg.UserAgent
+		c.cfg.UserAgent = cfg.UserAgent
 	}
 	if cfg.Rate > 0 {
-		c.Rate = cfg.Rate
+		c.cfg.Rate = cfg.Rate
 	}
 	if cfg.Retries > 0 {
-		c.Retries = cfg.Retries
+		c.cfg.Retries = cfg.Retries
 	}
 	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.http.Timeout = cfg.Timeout
 	}
 	return c, nil
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type searchInput struct {
+	MinMag float64 `kit:"flag"         help:"minimum magnitude"`
+	MaxMag float64 `kit:"flag"         help:"maximum magnitude"`
+	Start  string  `kit:"flag"         help:"start date (YYYY-MM-DD)"`
+	End    string  `kit:"flag"         help:"end date (YYYY-MM-DD)"`
+	Limit  int     `kit:"flag,inherit" help:"max results"`
+	Offset int     `kit:"flag"         help:"result offset"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type recentInput struct {
+	MinMag float64 `kit:"flag"         help:"minimum magnitude (default 1.0)"`
 	Limit  int     `kit:"flag,inherit" help:"max results"`
+	Client *Client `kit:"inject"`
+}
+
+type countInput struct {
+	MinMag float64 `kit:"flag"  help:"minimum magnitude"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
-	if err != nil {
-		return mapErr(err)
+func searchEvents(ctx context.Context, in searchInput, emit func(*Event) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
 	}
-	return emit(p)
-}
-
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+	events, err := in.Client.SearchEvents(ctx, in.MinMag, in.MaxMag, in.Start, in.End, limit, in.Offset)
 	if err != nil {
-		return mapErr(err)
+		return err
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for _, e := range events {
+		if err := emit(e); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full emsc.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized emsc reference: %q", input)
+func recentEvents(ctx context.Context, in recentInput, emit func(*Event) error) error {
+	minMag := in.MinMag
+	if minMag <= 0 {
+		minMag = 1.0
 	}
-	return "page", id, nil
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	events, err := in.Client.SearchEvents(ctx, minMag, 0, "", "", limit, 0)
+	if err != nil {
+		return err
+	}
+	for _, e := range events {
+		if err := emit(e); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
+func countEvents(ctx context.Context, in countInput, emit func(*EventCount) error) error {
+	n, err := in.Client.GetCount(ctx, in.MinMag)
+	if err != nil {
+		return err
+	}
+	return emit(&EventCount{Total: n})
+}
+
+// --- URI driver ---
+
+// Classify turns a bare event id or EMSC URL into (type, id).
+func (Domain) Classify(input string) (string, string, error) {
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "", "", errs.Usage("empty EMSC reference")
+	}
+	return "event", input, nil
+}
+
+// Locate returns the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "event":
+		return fmt.Sprintf("https://www.seismicportal.eu/eventdetails.html?unid=%s", id), nil
+	default:
 		return "", errs.Usage("emsc has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
-}
-
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
-func mapErr(err error) error {
-	return err
 }
